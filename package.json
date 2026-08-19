@@ -1,0 +1,38 @@
+{
+  "name": "kg-indirect-writer",
+  "version": "1.0.0",
+  "description": "MS PGothic 16px ASCII art letter-spacing compensation",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/keage/KGIndirectWriter.git"
+  },
+  "main": "./KGIndirectWriter.js",
+  "module": "./KGIndirectWriter.mjs",
+  "exports": {
+    ".": {
+      "import": "./KGIndirectWriter.mjs",
+      "require": "./KGIndirectWriter.js",
+      "default": "./KGIndirectWriter.js"
+    }
+  },
+  "files": [
+    "KGIndirectWriter.js",
+    "KGIndirectWriter.min.js",
+    "KGIndirectWriter.mjs",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "terser KGIndirectWriter.js --compress --mangle --ecma 2020 --comments /^!/ --output KGIndirectWriter.min.js",
+    "check": "node --check KGIndirectWriter.js && node --check KGIndirectWriter.min.js && node --check KGIndirectWriter.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0",
+    "terser": "^5.50.0"
+  }
+}
