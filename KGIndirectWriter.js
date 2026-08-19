@@ -1,162 +1,760 @@
+/*! KGIndirectWriter v1.0.0 | Copyright (c) 2016 YAMASINA Keage | MIT License */
 /**
- * @file DirectWrite 環境で AA のズレが発生する文字の letter-spacing をよしなに調整
- 
+ * @file MS PGothic 16px の AA を従来の文字幅へ近づける letter-spacing 補正
  * @author YAMASINA Keage, keage.tokyo
- * @version 0.0.7
+ * @version 1.0.0
  */
 
+(function (global) {
+  "use strict"
 
-var KGIndirectWriter = {}
+  const GENERATED_ATTRIBUTE = "data-kgiw"
+  const DEFAULT_FRAME_BUDGET_MS = 4
+  const TIME_CHECK_INTERVAL = 32
+  const GRAPHEME_SCAN_CHUNK_SIZE = 4096
+  const XHTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
+  const ELEMENT_NODE = 1
+  const TEXT_NODE = 3
+  const COMMENT_NODE = 8
+  const SHOW_ELEMENT = 1
+  const SHOW_TEXT = 4
+  const FILTER_ACCEPT = 1
+  const FILTER_REJECT = 2
+  const FILTER_SKIP = 3
+  const detectionCache = new WeakMap()
+  const activeOperations = new Set()
+  const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
+  const complexGraphemePattern = /[\p{Mark}\p{Grapheme_Extend}\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u0e33\u0eb3\u1100-\u11ff\u200d\u{110bd}\u{110cd}\u{111c2}-\u{111c3}\u{113d1}\u{1193f}\u{11941}\u{11a84}-\u{11a89}\u{11d46}\u{11f02}\u{1f1e6}-\u{1f1ff}\u{1f3fb}-\u{1f3ff}]/u
+  const graphemeSegmenter = typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null
 
-/**
- * 処理から除外する HTML タグ
- * @return {Array} KGIndirectWriter.excludedTags
- */
-KGIndirectWriter.excludedTags = ["SCRIPT", "STYLE", "TITLE"]
+  const KGIndirectWriter = {}
 
-/**
- * string を 1 文字ずつ分解
- * 各文字ごとに span を生成し trackingTable に従い letter-spacing を挿入
- * span を挿入した HTML を返却
- * 
- * @param {String} string - autoTrackingForAA から渡されたテキストノード内の文字列
- * @return {String}
- */
-KGIndirectWriter.adjustLetterSpacing = (string) => {
-	return Array.from(string.replace(/ +/g," ")).reduce((element, currentChar) => {
-		const char = currentChar.charCodeAt()
-		const d = document
+  /** 処理から除外する HTML タグ */
+  KGIndirectWriter.excludedTags = [
+    "SCRIPT",
+    "STYLE",
+    "TITLE",
+    "TEXTAREA",
+    "OPTION",
+    "NOSCRIPT",
+    "TEMPLATE",
+  ]
 
-		if (typeof KGIndirectWriter.trackingTable[char] !== "undefined") {
-			const span = d.createElement("span")
-			span.appendChild(d.createTextNode(currentChar))
-			span.setAttribute("style", `letter-spacing:${KGIndirectWriter.trackingTable[char]}px;`)
-			element.appendChild(span)
-		} else {
-			element.appendChild(d.createTextNode(currentChar))
-		}
-	
-		return element
-	}, document.createDocumentFragment())
-}
+  /** 生成した span を識別する属性名 */
+  KGIndirectWriter.generatedAttribute = GENERATED_ATTRIBUTE
 
-/**
- * 渡されたノードから
- * 1. 要素ノードは再帰的に読み込む (KGIndirectWriter.excludedTags に記述された要素は 3. と同様の処理)
- * 2. テキストノードは adjustLetterSpacing に処理を渡し HTML を生成
- * 3. それ以外は素通し
- * 上記 2., 3. で生成された HTML を返す
- * 
- * @param {HTMLElement} node
- * @return {String} html
-*/ 
-KGIndirectWriter.autoTrackingForAA = (node) => {
-	let html = document.createDocumentFragment()
-	
-	for (let childNode of node.childNodes) {
-		if (childNode.nodeType === node.ELEMENT_NODE) {
-		
-			if (KGIndirectWriter.excludedTags.indexOf(childNode.tagName) === -1) {
-				const element = childNode.cloneNode(false)
+  function getDocument(target) {
+    if (target && target.nodeType === 9) return target
+    if (target && target.ownerDocument) return target.ownerDocument
+    return global.document || null
+  }
 
-				while (element.firstChild) {
-					element.removeChild(element.firstChild)
-				}
-				element.appendChild(KGIndirectWriter.autoTrackingForAA(childNode))
-				html.appendChild(element)
-			} else {
-				html.appendChild(childNode)
-			}
-			
-		} else if (childNode.nodeType === node.TEXT_NODE) {
-			html.appendChild(KGIndirectWriter.adjustLetterSpacing(childNode.nodeValue))
-		} else {
-			html.appendChild(childNode)
-		} 
-	}
-	return html
-}
+  function now(document) {
+    const view = document && document.defaultView
+    const performance = (view && view.performance) || global.performance
+    return performance && typeof performance.now === "function" ? performance.now() : Date.now()
+  }
 
-/**
- * 表示領域外に文字幅計測用の span 要素と、それらを格納する div 要素を生成
- * "!" と ";" の横幅で DirectWrite 環境か否か判定
- * 
- * @return {Boolean} directWriteIsEnabled DirectWrite 環境ならtrue
- */
-KGIndirectWriter.isDirectWriteEnabled = () => {
-	let directWriteIsEnabled = false
-	const d = document, div = d.createElement("div")
-	const glyphs = {
-		"!" : {
-			id : "__kg-exclamation__",
-			width : 3.5
-		},
-		";" : {
-			id : "__kg-semicolon__",
-			width : 3.25
-		}
-	}
+  function isEditable(element) {
+    if (element.isContentEditable === true) return true
+    const attribute = element.getAttribute("contenteditable")
+    if (attribute === null) return false
+    const value = attribute.toLowerCase()
+    return value === "" || value === "true" || value === "plaintext-only"
+  }
 
-	/**
-	 * span 要素の生成
-	 * 
-	 * @param {String} char
-	 * @param {String} id
-	 * @return {HTMLSpanElement} span
-	 */
-	const createSpan = (char, id) => {
-		const span = d.createElement("span")
+  function isExcludedElement(element, includeEditable) {
+    if (!element || element.nodeType !== ELEMENT_NODE) return false
+    if (element.hasAttribute(GENERATED_ATTRIBUTE)) return true
+    if (element.namespaceURI !== XHTML_NAMESPACE) return true
+    if (KGIndirectWriter.excludedTags.includes(String(element.tagName).toUpperCase())) return true
+    return !includeEditable && isEditable(element)
+  }
 
-		span.style.cssText = "font-family:'ＭＳ Ｐゴシック','MS Pゴシック','MS PGothic','ＭＳＰゴシック','MSPゴシック';font-size:16px;"
-		span.setAttribute("id", id)
-		span.appendChild(d.createTextNode(char))
-			
-		return span
-	}
-	
-	div.style.cssText = "position:absolute;top:-9999px;left:-9999px;width:300px;height:300px;line-height:normal;margin:0;padding:0;"
-	div.setAttribute("id", "__kg-div__")
-	  
-	Object.keys(glyphs).map((char) => { div.appendChild(createSpan(char, glyphs[char].id)) })
-    
-	d.getElementsByTagName("body")[0].appendChild(div)
-	
-	if (Object.keys(glyphs).every(char => d.getElementById(glyphs[char].id).getBoundingClientRect().width === glyphs[char].width )) {
-		directWriteIsEnabled = true
-	}
+  function collectTextNodes(root, options) {
+    if (isExcludedElement(root, options.includeEditable)) return []
 
-	div.parentNode.removeChild(div)
+    const document = getDocument(root)
+    const walker = document.createTreeWalker(root, SHOW_ELEMENT | SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === ELEMENT_NODE) {
+          return isExcludedElement(node, options.includeEditable) ? FILTER_REJECT : FILTER_SKIP
+        }
+        return node.nodeType === TEXT_NODE && node.data ? FILTER_ACCEPT : FILTER_REJECT
+      },
+    })
+    const textNodes = []
+    let currentNode
 
-	return directWriteIsEnabled
-}
+    while ((currentNode = walker.nextNode())) {
+      if (currentNode.nodeType === TEXT_NODE) textNodes.push(currentNode)
+    }
+    return textNodes
+  }
 
-/*
- * ここから開始
- * AA の存在する要素を CSS 形式で指定
- * @example KGIndirectWriter.process(".aa");
- * 
- * @param {string} selectors KGIndirectWriter で処理したい要素の CSS セレクタ
-*/
-KGIndirectWriter.process = (selectors) => {
-	if (KGIndirectWriter.isDirectWriteEnabled()) {
-		const d = document
-		const elementList = d.querySelectorAll(selectors)
-		const bodyStyle = d.getElementsByTagName("body")[0].style
+  function adjustmentFor(segment) {
+    const codePoint = segment.codePointAt(0)
+    const codePointLength = codePoint > 0xffff ? 2 : 1
 
-		for (let element of elementList) {
-			if (KGIndirectWriter.excludedTags.indexOf(element.tagName) === -1) {
-				requestAnimationFrame(() => { 
-					let clone = element.cloneNode(true)
+    // 複数 code point の書記素クラスタ内には要素境界を挿入しない。
+    if (segment.length !== codePointLength || !hasOwn(KGIndirectWriter.trackingTable, codePoint)) {
+      return undefined
+    }
+    return KGIndirectWriter.trackingTable[codePoint]
+  }
 
-					while (element.firstChild) {
-						element.removeChild(element.firstChild)
-					}
-					element.appendChild(KGIndirectWriter.autoTrackingForAA(clone))
-				})
-			}
-		}
-	}
-}
+  function segmentIterator(string, useSegmenter) {
+    if (useSegmenter) return graphemeSegmenter.segment(string)[Symbol.iterator]()
+    return string[Symbol.iterator]()
+  }
+
+  function edgeCodePoint(string, fromEnd) {
+    if (!string) return ""
+    if (!fromEnd) {
+      const codePoint = string.codePointAt(0)
+      return String.fromCodePoint(codePoint)
+    }
+    const end = string.length - 1
+    const last = string.charCodeAt(end)
+    const previous = end > 0 ? string.charCodeAt(end - 1) : 0
+    const start = last >= 0xdc00 && last <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff
+      ? end - 1
+      : end
+    return string.slice(start)
+  }
+
+  function boundaryMayJoin(left, right) {
+    return complexGraphemePattern.test(edgeCodePoint(left, true)) ||
+      complexGraphemePattern.test(edgeCodePoint(right, false))
+  }
+
+  function nearestRenderedText(node, property) {
+    let sibling = node[property]
+    while (sibling) {
+      if (sibling.nodeType === TEXT_NODE) {
+        if (sibling.data) return sibling
+      } else if (sibling.nodeType !== COMMENT_NODE) {
+        return null
+      }
+      sibling = sibling[property]
+    }
+    return null
+  }
+
+  function crossesComplexGraphemeBoundary(node) {
+    const previous = nearestRenderedText(node, "previousSibling")
+    if (previous && boundaryMayJoin(previous.data, node.data)) return true
+
+    const next = nearestRenderedText(node, "nextSibling")
+    return Boolean(next && boundaryMayJoin(node.data, next.data))
+  }
+
+  function createAdjustmentState(source, document, node, root) {
+    if (!source || (node && crossesComplexGraphemeBoundary(node))) return null
+    return {
+      consumedLength: 0,
+      createdSpans: 0,
+      document,
+      fragment: null,
+      iterator: null,
+      node,
+      phase: "scan",
+      plainTextStart: -1,
+      root,
+      scanIndex: 0,
+      source,
+      usesSegmenter: false,
+    }
+  }
+
+  function scanGraphemeChunk(state) {
+    let end = Math.min(state.scanIndex + GRAPHEME_SCAN_CHUNK_SIZE, state.source.length)
+
+    // UTF-16 surrogate pair を chunk 境界で分けない。
+    if (
+      end < state.source.length &&
+      state.source.charCodeAt(end - 1) >= 0xd800 &&
+      state.source.charCodeAt(end - 1) <= 0xdbff
+    ) end += 1
+
+    const hasComplexGraphemes = complexGraphemePattern.test(
+      state.source.slice(state.scanIndex, end),
+    )
+    state.scanIndex = end
+
+    if (hasComplexGraphemes) {
+      // Segmenter のない環境では複雑な書記素を壊すより、ノード全体を補正しない。
+      if (!graphemeSegmenter) {
+        state.phase = "done"
+        return
+      }
+      state.usesSegmenter = true
+      state.iterator = segmentIterator(state.source, true)
+      state.phase = "segment"
+      return
+    }
+
+    if (state.scanIndex >= state.source.length) {
+      state.iterator = segmentIterator(state.source, false)
+      state.phase = "segment"
+    }
+  }
+
+  function advanceAdjustmentState(state) {
+    if (state.phase === "scan") {
+      scanGraphemeChunk(state)
+      return false
+    }
+    if (state.phase === "done") return true
+
+    const next = state.iterator.next()
+    if (next.done) {
+      state.phase = "done"
+      return true
+    }
+    appendSegment(state, state.usesSegmenter ? next.value.segment : next.value)
+    return false
+  }
+
+  function flushPlainText(state, end = state.consumedLength) {
+    if (state.plainTextStart < 0) return
+    state.fragment.appendChild(
+      state.document.createTextNode(state.source.slice(state.plainTextStart, end)),
+    )
+    state.plainTextStart = -1
+  }
+
+  function appendSegment(state, segment) {
+    const segmentStart = state.consumedLength
+    state.consumedLength += segment.length
+    const adjustment = adjustmentFor(segment)
+
+    if (typeof adjustment === "undefined") {
+      if (state.createdSpans > 0 && state.plainTextStart < 0) {
+        state.plainTextStart = segmentStart
+      }
+      return
+    }
+
+    if (!state.fragment) state.fragment = state.document.createDocumentFragment()
+    if (state.createdSpans === 0 && segmentStart > 0) {
+      state.fragment.appendChild(state.document.createTextNode(state.source.slice(0, segmentStart)))
+    } else {
+      flushPlainText(state, segmentStart)
+    }
+    const span = state.document.createElement("span")
+    span.setAttribute(GENERATED_ATTRIBUTE, "")
+    span.style.letterSpacing = `${adjustment}px`
+    span.appendChild(state.document.createTextNode(segment))
+    state.fragment.appendChild(span)
+    state.createdSpans += 1
+  }
+
+  function isStateCurrent(state, options) {
+    if (!state.node.parentNode || state.node.data !== state.source) return false
+    if (crossesComplexGraphemeBoundary(state.node)) return false
+    if (options.allowDetached !== true && state.root.isConnected === false) return false
+    if (isExcludedElement(state.root, options.includeEditable)) return false
+
+    let ancestor = state.node.parentNode
+    while (ancestor && ancestor !== state.root) {
+      if (isExcludedElement(ancestor, options.includeEditable)) return false
+      ancestor = ancestor.parentNode
+    }
+    return ancestor === state.root
+  }
+
+  function commitState(state, report, options) {
+    if (!isStateCurrent(state, options)) {
+      report.skippedTextNodes += 1
+      return
+    }
+    if (state.createdSpans === 0) {
+      report.skippedTextNodes += 1
+      return
+    }
+
+    flushPlainText(state)
+    state.node.parentNode.replaceChild(state.fragment, state.node)
+    report.processedTextNodes += 1
+    report.createdSpans += state.createdSpans
+  }
+
+  /**
+   * 文字列を grapheme 単位で読み、補正対象だけを span にする。
+   * 未補正文字は連続した Text ノードへまとめ、空白・改行は変更しない。
+   *
+   * @param {String} string
+   * @param {Document} [targetDocument]
+   * @return {DocumentFragment}
+   */
+  KGIndirectWriter.adjustLetterSpacing = (string, targetDocument) => {
+    const document = getDocument(targetDocument)
+    if (!document) throw new Error("KGIndirectWriter requires a DOM Document")
+
+    const source = String(string)
+    const state = createAdjustmentState(source, document, null, null)
+    if (!state) return document.createDocumentFragment()
+
+    while (!advanceAdjustmentState(state)) {}
+    if (state.createdSpans === 0) {
+      state.fragment = document.createDocumentFragment()
+      state.fragment.appendChild(document.createTextNode(source))
+    } else {
+      flushPlainText(state)
+    }
+    return state.fragment
+  }
+
+  /**
+   * 渡された要素の子 DOM を複製し、テキストだけを補正した Fragment を返す。
+   * 互換 API。通常は既存 DOM を保持する process() を使う。
+   *
+   * @param {HTMLElement} node
+   * @param {Object} [options]
+   * @return {DocumentFragment}
+   */
+  KGIndirectWriter.autoTrackingForAA = (node, options = {}) => {
+    const document = getDocument(node)
+    if (!document || !node || typeof node.cloneNode !== "function") {
+      throw new TypeError("autoTrackingForAA requires a DOM Node")
+    }
+
+    const clone = node.cloneNode(true)
+    clone.normalize()
+    const textNodes = collectTextNodes(clone, options)
+
+    for (const textNode of textNodes) {
+      if (crossesComplexGraphemeBoundary(textNode)) continue
+      textNode.parentNode.replaceChild(
+        KGIndirectWriter.adjustLetterSpacing(textNode.data, document),
+        textNode,
+      )
+    }
+
+    const fragment = document.createDocumentFragment()
+    while (clone.firstChild) fragment.appendChild(clone.firstChild)
+    return fragment
+  }
+
+  /**
+   * MS PGothic 16px の旧 DirectWrite metric signature を測定する。
+   * Web 標準には renderer 判定 API がないため、結果は Document ごとにキャッシュする。
+   *
+   * @param {Document} [targetDocument]
+   * @param {Object} [options]
+   * @return {Boolean}
+   */
+  KGIndirectWriter.isDirectWriteEnabled = (targetDocument, options = {}) => {
+    const document = getDocument(targetDocument)
+    if (!document) return false
+    if (!options.refresh && detectionCache.has(document)) return detectionCache.get(document)
+
+    const parent = document.body || document.documentElement
+    if (!parent) return false
+
+    const glyphs = [
+      { character: "!", width: 3.5 },
+      { character: ";", width: 3.25 },
+    ]
+    const container = document.createElement("div")
+    const spans = []
+    let cacheable = false
+    let enabled = false
+
+    container.style.cssText = "all:initial;contain:strict;display:block;position:fixed;top:-10000px;left:-10000px;width:300px;height:300px;visibility:hidden;pointer-events:none;white-space:pre;direction:ltr;writing-mode:horizontal-tb;"
+
+    try {
+      for (const glyph of glyphs) {
+        const span = document.createElement("span")
+        span.style.cssText = "all:initial;display:inline;font-family:'ＭＳ Ｐゴシック','MS Pゴシック','MS PGothic','ＭＳＰゴシック','MSPゴシック';font-size:16px;font-style:normal;font-weight:400;font-stretch:normal;font-kerning:none;font-variant:normal;letter-spacing:normal;line-height:normal;text-transform:none;"
+        span.appendChild(document.createTextNode(glyph.character))
+        spans.push(span)
+        container.appendChild(span)
+      }
+
+      parent.appendChild(container)
+      const widths = spans.map(span => span.getBoundingClientRect().width)
+      cacheable = widths.every(width => Number.isFinite(width) && width > 0)
+      enabled = cacheable && glyphs.every((glyph, index) => (
+        Math.abs(widths[index] - glyph.width) <= 1 / 128
+      ))
+    } catch (_error) {
+      enabled = false
+    } finally {
+      container.remove()
+    }
+
+    if (cacheable) detectionCache.set(document, enabled)
+    return enabled
+  }
+
+  KGIndirectWriter.clearDetectionCache = targetDocument => {
+    const document = getDocument(targetDocument)
+    return document ? detectionCache.delete(document) : false
+  }
+
+  function resolveElements(selectors, root) {
+    if (typeof selectors === "string") return Array.from(root.querySelectorAll(selectors))
+    if (selectors && selectors.nodeType === ELEMENT_NODE) return [selectors]
+    if (selectors && typeof selectors[Symbol.iterator] === "function") return Array.from(selectors)
+    throw new TypeError("process requires a selector, Element, or iterable of Elements")
+  }
+
+  function deduplicateElements(elements, options) {
+    const unique = []
+    const seen = new Set()
+
+    for (const element of elements) {
+      if (
+        !element ||
+        element.nodeType !== ELEMENT_NODE ||
+        seen.has(element) ||
+        isExcludedElement(element, options.includeEditable)
+      ) continue
+      seen.add(element)
+      unique.push(element)
+    }
+
+    const selected = new Set(unique)
+    return unique.filter(element => {
+      let parent = element.parentNode
+      while (parent) {
+        if (selected.has(parent)) return false
+        parent = parent.parentNode
+      }
+      return true
+    })
+  }
+
+  function defaultScheduler(document, callback) {
+    const view = document.defaultView || global
+    if (view && typeof view.requestAnimationFrame === "function") {
+      return view.requestAnimationFrame(callback)
+    }
+    return (view.setTimeout || global.setTimeout)(callback, 0)
+  }
+
+  function createTraversalState(elements, options) {
+    return {
+      elementIndex: 0,
+      elements,
+      options,
+      stack: [],
+    }
+  }
+
+  // 1回につき高々1 DOM node だけを訪問し、巨大な subtree の列挙も frame 間で分割する。
+  function nextTraversalStep(state) {
+    if (state.stack.length === 0) {
+      if (state.elementIndex >= state.elements.length) return { done: true }
+      const root = state.elements[state.elementIndex]
+      state.elementIndex += 1
+      if (state.options.allowDetached !== true && root.isConnected === false) return { done: false }
+      state.stack.push({ next: root.firstChild, root })
+      return { done: false }
+    }
+
+    const frame = state.stack[state.stack.length - 1]
+    if (state.options.allowDetached !== true && frame.root.isConnected === false) {
+      state.stack.length = 0
+      return { done: false }
+    }
+    if (!frame.next) {
+      state.stack.pop()
+      return { done: false }
+    }
+
+    const node = frame.next
+    frame.next = node.nextSibling
+
+    if (node.nodeType === ELEMENT_NODE) {
+      if (!isExcludedElement(node, state.options.includeEditable)) {
+        state.stack.push({ next: node.firstChild, root: frame.root })
+      }
+      return { done: false }
+    }
+
+    if (node.nodeType === TEXT_NODE && node.data) {
+      return { done: false, root: frame.root, textNode: node }
+    }
+    return { done: false }
+  }
+
+  function elementsOverlap(first, second) {
+    if (first === second) return true
+    try {
+      return first.contains(second) || second.contains(first)
+    } catch (_error) {
+      return false
+    }
+  }
+
+  function overlappingOperations(elements) {
+    const operations = new Set()
+    for (const operation of activeOperations) {
+      if (elements.some(element => operation.elements.some(active => elementsOverlap(element, active)))) {
+        operations.add(operation.promise)
+      }
+    }
+    return operations
+  }
+
+  function waitForOperations(operations, signal, retry, report, document, startedAt) {
+    return new Promise((resolve, reject) => {
+      let settled = false
+      const canListen = signal && typeof signal.addEventListener === "function"
+
+      const removeAbortListener = () => {
+        if (canListen && typeof signal.removeEventListener === "function") {
+          try {
+            signal.removeEventListener("abort", onAbort)
+          } catch (_error) {}
+        }
+      }
+      const settle = callback => value => {
+        if (settled) return
+        settled = true
+        removeAbortListener()
+        callback(value)
+      }
+      const onAbort = () => {
+        report.aborted = true
+        try {
+          report.duration = now(document) - startedAt
+        } catch (error) {
+          settle(reject)(error)
+          return
+        }
+        settle(resolve)(report)
+      }
+
+      if (canListen) signal.addEventListener("abort", onAbort, { once: true })
+      if (signal && signal.aborted) {
+        onAbort()
+        return
+      }
+
+      Promise.allSettled(Array.from(operations)).then(() => {
+        if (settled) return
+        if (signal && signal.aborted) {
+          onAbort()
+          return
+        }
+        Promise.resolve().then(retry).then(value => {
+          value.startedAt = startedAt
+          value.duration = now(document) - startedAt
+          value.matchedElements = report.matchedElements
+          value.targetElements = report.targetElements
+          return value
+        }).then(settle(resolve), settle(reject))
+      }, settle(reject))
+    })
+  }
+
+  function emptyReport(startedAt) {
+    return {
+      aborted: false,
+      applied: false,
+      createdSpans: 0,
+      duration: 0,
+      frames: 0,
+      matchedElements: 0,
+      processedTextNodes: 0,
+      skippedTextNodes: 0,
+      targetElements: 0,
+      startedAt,
+    }
+  }
+
+  /**
+   * AA を含む要素を補正する。DOM identity を維持し、長い処理は frame 間で分割する。
+   *
+   * @example await KGIndirectWriter.process(".aa")
+   * @param {String|Element|Iterable<Element>} selectors
+   * @param {Object} [options]
+   * @param {"auto"|"force"|"off"} [options.mode="auto"]
+   * @param {Number} [options.frameBudgetMs=4]
+   * @param {Document|Element|ShadowRoot} [options.root=document]
+   * @return {Promise<Object>}
+   */
+  KGIndirectWriter.process = (selectors, options = {}) => {
+    let document
+    let startedAt
+
+    try {
+      const inferredRoot = selectors && selectors.nodeType === ELEMENT_NODE
+        ? selectors.ownerDocument
+        : global.document
+      const root = options.root || inferredRoot
+      document = getDocument(root)
+
+      if (!root || !document || typeof root.querySelectorAll !== "function") {
+        return Promise.reject(new Error("KGIndirectWriter.process requires a queryable DOM root"))
+      }
+
+      startedAt = now(document)
+      const report = emptyReport(startedAt)
+      const mode = options.mode || (options.force ? "force" : "auto")
+      if (!["auto", "force", "off"].includes(mode)) {
+        return Promise.reject(new TypeError(`Unknown KGIndirectWriter mode: ${mode}`))
+      }
+
+      const configuredBudget = options.frameBudgetMs === undefined
+        ? DEFAULT_FRAME_BUDGET_MS
+        : Number(options.frameBudgetMs)
+      const frameBudgetMs = configuredBudget === Infinity
+        ? Infinity
+        : Math.max(1, Number.isFinite(configuredBudget) ? configuredBudget : DEFAULT_FRAME_BUDGET_MS)
+      const schedule = typeof options.scheduler === "function"
+        ? options.scheduler
+        : callback => defaultScheduler(document, callback)
+      const signal = options.signal
+
+      if (mode === "off") {
+        report.duration = now(document) - startedAt
+        return Promise.resolve(report)
+      }
+      if (signal && signal.aborted) {
+        report.aborted = true
+        report.duration = now(document) - startedAt
+        return Promise.resolve(report)
+      }
+      const requestedElements = resolveElements(selectors, root)
+      report.matchedElements = requestedElements.length
+      const elements = deduplicateElements(requestedElements, options)
+      report.targetElements = elements.length
+      if (elements.length === 0) {
+        report.duration = now(document) - startedAt
+        return Promise.resolve(report)
+      }
+
+      if (mode === "auto" && !KGIndirectWriter.isDirectWriteEnabled(document)) {
+        report.duration = now(document) - startedAt
+        return Promise.resolve(report)
+      }
+      report.applied = true
+
+      const pendingOperations = overlappingOperations(elements)
+      if (pendingOperations.size > 0) {
+        return waitForOperations(
+          pendingOperations,
+          signal,
+          () => KGIndirectWriter.process(elements, { ...options, root }),
+          report,
+          document,
+          startedAt,
+        )
+      }
+
+      const traversal = createTraversalState(elements, options)
+      let currentState = null
+      let finished = false
+      let resolveWork
+      let rejectWork
+      const workPromise = new Promise((resolve, reject) => {
+        resolveWork = resolve
+        rejectWork = reject
+      })
+      const operation = { elements, promise: workPromise }
+      activeOperations.add(operation)
+
+      const canListen = signal && typeof signal.addEventListener === "function"
+      const removeAbortListener = () => {
+        if (canListen && typeof signal.removeEventListener === "function") {
+          try {
+            signal.removeEventListener("abort", onAbort)
+          } catch (_error) {}
+        }
+      }
+      const cleanup = () => {
+        activeOperations.delete(operation)
+        removeAbortListener()
+        currentState = null
+      }
+      const finish = () => {
+        if (finished) return
+        try {
+          report.duration = now(document) - startedAt
+        } catch (error) {
+          fail(error)
+          return
+        }
+        finished = true
+        cleanup()
+        resolveWork(report)
+      }
+      const fail = error => {
+        if (finished) return
+        finished = true
+        cleanup()
+        rejectWork(error)
+      }
+      const onAbort = () => {
+        report.aborted = true
+        finish()
+      }
+
+      const run = () => {
+        if (finished) return
+        if (signal && signal.aborted) {
+          onAbort()
+          return
+        }
+
+        try {
+          report.frames += 1
+          const sliceStartedAt = now(document)
+          while (!finished) {
+            for (let count = 0; count < TIME_CHECK_INTERVAL; count += 1) {
+              if (currentState) {
+                if (advanceAdjustmentState(currentState)) {
+                  commitState(currentState, report, options)
+                  currentState = null
+                }
+                continue
+              }
+
+              const step = nextTraversalStep(traversal)
+              if (step.done) {
+                finish()
+                return
+              }
+              if (step.textNode) {
+                currentState = createAdjustmentState(
+                  step.textNode.data,
+                  step.textNode.ownerDocument,
+                  step.textNode,
+                  step.root,
+                )
+                if (!currentState) report.skippedTextNodes += 1
+              }
+            }
+
+            if (now(document) - sliceStartedAt >= frameBudgetMs) {
+              schedule(run)
+              return
+            }
+          }
+        } catch (error) {
+          fail(error)
+        }
+      }
+
+      try {
+        if (canListen) signal.addEventListener("abort", onAbort, { once: true })
+        if (signal && signal.aborted) onAbort()
+        else schedule(run)
+      } catch (error) {
+        fail(error)
+      }
+      return workPromise
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
 
 /**
  * @type {Object} KGIndirectWriter.trackingTable
@@ -11043,84 +11641,6 @@ KGIndirectWriter.trackingTable = {
 65439:.3125
 }
 
-/**
- * Array.from の polyfill
- */
-// Production steps of ECMA-262, Edition 6, 22.1.2.1
-// Reference: https://people.mozilla.org/~jorendorff/es6-draft.html#sec-array.from
-if (!Array.from) {
-  Array.from = (function () {
-    var toStr = Object.prototype.toString;
-    var isCallable = function (fn) {
-      return typeof fn === 'function' || toStr.call(fn) === '[object Function]';
-    };
-    var toInteger = function (value) {
-      var number = Number(value);
-      if (isNaN(number)) { return 0; }
-      if (number === 0 || !isFinite(number)) { return number; }
-      return (number > 0 ? 1 : -1) * Math.floor(Math.abs(number));
-    };
-    var maxSafeInteger = Math.pow(2, 53) - 1;
-    var toLength = function (value) {
-      var len = toInteger(value);
-      return Math.min(Math.max(len, 0), maxSafeInteger);
-    };
-
-    // The length property of the from method is 1.
-    return function from(arrayLike/*, mapFn, thisArg */) {
-      // 1. Let C be the this value.
-      var C = this;
-
-      // 2. Let items be ToObject(arrayLike).
-      var items = Object(arrayLike);
-
-      // 3. ReturnIfAbrupt(items).
-      if (arrayLike == null) {
-        throw new TypeError("Array.from requires an array-like object - not null or undefined");
-      }
-
-      // 4. If mapfn is undefined, then let mapping be false.
-      var mapFn = arguments.length > 1 ? arguments[1] : void undefined;
-      var T;
-      if (typeof mapFn !== 'undefined') {
-        // 5. else      
-        // 5. a If IsCallable(mapfn) is false, throw a TypeError exception.
-        if (!isCallable(mapFn)) {
-          throw new TypeError('Array.from: when provided, the second argument must be a function');
-        }
-
-        // 5. b. If thisArg was supplied, let T be thisArg; else let T be undefined.
-        if (arguments.length > 2) {
-          T = arguments[2];
-        }
-      }
-
-      // 10. Let lenValue be Get(items, "length").
-      // 11. Let len be ToLength(lenValue).
-      var len = toLength(items.length);
-
-      // 13. If IsConstructor(C) is true, then
-      // 13. a. Let A be the result of calling the [[Construct]] internal method of C with an argument list containing the single item len.
-      // 14. a. Else, Let A be ArrayCreate(len).
-      var A = isCallable(C) ? Object(new C(len)) : new Array(len);
-
-      // 16. Let k be 0.
-      var k = 0;
-      // 17. Repeat, while k < len… (also steps a - h)
-      var kValue;
-      while (k < len) {
-        kValue = items[k];
-        if (mapFn) {
-          A[k] = typeof T === 'undefined' ? mapFn(kValue, k) : mapFn.call(T, kValue, k);
-        } else {
-          A[k] = kValue;
-        }
-        k += 1;
-      }
-      // 18. Let putStatus be Put(A, "length", len, true).
-      A.length = len;
-      // 20. Return A.
-      return A;
-    };
-  }());
-}
+  if (typeof module === "object" && module.exports) module.exports = KGIndirectWriter
+  global.KGIndirectWriter = KGIndirectWriter
+})(typeof globalThis !== "undefined" ? globalThis : window)
